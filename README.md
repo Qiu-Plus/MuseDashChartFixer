@@ -38,13 +38,17 @@
 
 - 方案 2 只新增文件，**绝不修改/删除**源 .mdm
 - 方案 1 只改写 .mdm 里的 info.json；改写前会把原始 info.json 备份到
-  `<游戏目录>\_ChartFixerBackup\<谱面名>\info.json`（附带 record.json 记录原路径、哈希、时间）
+  `<游戏目录>\_ChartFixerBackup\<Custom_Albums 内的相对目录>\<谱面名>\info.json`
+  （附带 record.json 记录原路径、哈希、时间）。不同子目录下的同名谱面会各自备份，不会共用目录；
+  若已有备份无法确认对应当前原件，程序会保留原谱不动并提示失败
 - 重复运行是安全的：已合法/已转换的谱面会被跳过
 - 程序不联网、不上传任何数据
 
 ## 备份与恢复
 
 - 备份目录：`<游戏目录>\_ChartFixerBackup\`
+- 目录内按谱面在 `Custom_Albums` 中的相对位置存放：
+  `...\_ChartFixerBackup\<相对目录>\<谱面名>\info.json`；两个不同子目录下的同名谱面不会互相覆盖
 - 需要还原时：把备份里的 `info.json` 重新写回对应 .mdm 包（用任意 zip 工具替换包内 info.json 即可），
   或直接用原始文件覆盖 .mdm
 - 建议转换前先把整个 `Custom_Albums` 复制一份（1000 多张谱时也建议保留原始 .mdm 备份）
@@ -63,12 +67,20 @@ MuseDashChartFixerCLI.exe --cli --scan "D:\...\Custom_Albums" --plan euterpe --j
 
 ```bat
 python main.py                            :: 图形界面
-python -m unittest discover -s tests -v   :: 运行 52 项单元测试
+python -m unittest discover -s tests -v   :: 运行 54 项单元测试
 python verify.py                          :: 独立集成验收（含与官方迁移结果逐字段比对）
 build_exe.bat                             :: 打包单文件版 + 命令行版 + 文件夹版（dist_portable）
 ```
 
 依赖：Python 3.10+（仅标准库，tkinter 随 Python 安装）。打包需 `pip install pyinstaller`。
+
+## 更新记录
+
+### 1.1.1
+- 修复：两个不同子目录下的同名谱面（如 `A/Song.mdm` 与 `B/Song.mdm`）会共用同一备份目录，
+  后修复的谱面可能覆盖前一份备份的问题；备份目录现在按相对目录隔离；
+- 复用/覆盖备份前会校验已有备份确实对应当前原件；无法确认时保留原谱不动并提示失败；
+- 新增对应的单元测试，并与模组版做了备份隔离/冲突保护回归。
 
 ## 常见问题
 

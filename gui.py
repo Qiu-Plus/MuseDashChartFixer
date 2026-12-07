@@ -38,7 +38,7 @@ else:
 
 
 APP_TITLE = "Muse Dash 谱面急救箱（喵斯兔损坏谱面修复）"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 PLAN_CAM = "cam"
 PLAN_CAM_FOLDER = "cam_folder"

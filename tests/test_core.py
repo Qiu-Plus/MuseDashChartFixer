@@ -694,12 +694,71 @@ class CamInplaceTests(CoreTestCase):
         self.assertEqual(info["scene"], "scene_02")
         self.assertEqual(info["difficulty2"], "7")
         self.assertEqual(core.validate_cam_info(info)[0], [])
-        # 原本没有 info.json，备份目录只需要 record.json
-        backup_dir = os.path.join(self.game, "_ChartFixerBackup", "no_info_fix")
+        # 原本没有 info.json，备份目录只需要 record.json（来源在 Custom_Albums 外，目录名带路径哈希）
+        backup_dir = core._backup_dir_for(item, item.payload or {}, self.game, self.custom_albums)
         self.assertTrue(os.path.isdir(backup_dir))
         self.assertFalse(os.path.exists(os.path.join(backup_dir, "info.json")))
         record = read_json(os.path.join(backup_dir, "record.json"))
         self.assertIsNone(record["sha256"])
+
+    def test_nested_same_name_mdm_backups_are_isolated(self):
+        """回归：不同子目录下同名 .mdm 不得共用备份，两份原始 info.json 都能分别恢复。"""
+        sources = [
+            os.path.join(FIXTURES, "Custom_Albums", DAMAGED_MDM_NAMES[1]),
+            os.path.join(FIXTURES, "Custom_Albums", DAMAGED_MDM_NAMES[3]),
+        ]
+        originals = {}
+        paths = []
+        for sub, source in zip(("A", "B"), sources):
+            target = os.path.join(self.custom_albums, sub, "Song.mdm")
+            copy_or_link(source, target)
+            with zipfile.ZipFile(target) as archive:
+                originals[sub] = archive.read("info.json")
+            paths.append(target)
+        items = core.scan(paths)
+        self.assertEqual(len(items), 2)
+        results = core.convert(
+            items,
+            "cam",
+            game_dir=self.game,
+            custom_albums_dir=self.custom_albums,
+            offline_dir=self.offline,
+        )
+        self.assertTrue(all(result.ok for result in results), [r.message for r in results])
+        backup_a = os.path.join(self.game, "_ChartFixerBackup", "A", "Song", "info.json")
+        backup_b = os.path.join(self.game, "_ChartFixerBackup", "B", "Song", "info.json")
+        self.assertTrue(os.path.isfile(backup_a))
+        self.assertTrue(os.path.isfile(backup_b))
+        self.assertNotEqual(os.path.dirname(backup_a), os.path.dirname(backup_b))
+        self.assertEqual(read_bytes(backup_a), originals["A"])
+        self.assertEqual(read_bytes(backup_b), originals["B"])
+        # 分别用各自的备份恢复，确认两份原始内容不互相覆盖
+        core._rewrite_mdm_info(os.path.join(self.custom_albums, "A", "Song.mdm"), read_bytes(backup_a))
+        core._rewrite_mdm_info(os.path.join(self.custom_albums, "B", "Song.mdm"), read_bytes(backup_b))
+        for sub in ("A", "B"):
+            with zipfile.ZipFile(os.path.join(self.custom_albums, sub, "Song.mdm")) as archive:
+                self.assertEqual(archive.read("info.json"), originals[sub])
+
+    def test_backup_conflict_keeps_source_unchanged(self):
+        """回归：已有备份无法对应当前原件时，必须失败并保留原谱/备份不动。"""
+        path = os.path.join(self.custom_albums, "conflict_sample.mdm")
+        copy_or_link(os.path.join(FIXTURES, "Custom_Albums", DAMAGED_MDM_NAMES[0]), path)
+        original_hash = sha256_file(path)
+        item = self.scan_one(path)
+        backup_dir = core._backup_dir_for(item, item.payload or {}, self.game, self.custom_albums)
+        os.makedirs(backup_dir, exist_ok=True)
+        conflicting = b'{"name":"other-chart"}'
+        write_bytes(os.path.join(backup_dir, "info.json"), conflicting)
+        write_bytes(
+            os.path.join(backup_dir, "record.json"),
+            json.dumps({"source_path": path, "sha256": "0" * 64}).encode("utf-8"),
+        )
+        result = self.convert_one(item, "cam")
+        self.assertFalse(result.ok)
+        self.assertIn("备份冲突", result.message)
+        self.assertIn("保留原谱不动", result.message)
+        self.assertEqual(sha256_file(path), original_hash)
+        self.assertEqual(read_bytes(os.path.join(backup_dir, "info.json")), conflicting)
 
     def test_cam_fix_folder_kind(self):
         folder = os.path.join(self.custom_albums, FOLDER_SAMPLE_NAME)

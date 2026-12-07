@@ -1377,20 +1377,135 @@ def _backup_root(source: str, game_dir: Optional[str], custom_albums_dir: Option
     return fallback
 
 
+def _path_token(path: str) -> str:
+    """路径哈希前 8 位：区分无法用相对目录区分的来源，避免备份目录共用。"""
+    normalized = os.path.normcase(os.path.abspath(path))
+    return hashlib.sha256(normalized.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+
+
+def _backup_relative_parts(source: str, custom_albums_dir: Optional[str]) -> Optional[list]:
+    """返回源所在目录相对 Custom_Albums 的分量；源不在 Custom_Albums 内时返回 None。
+
+    备份目录镜像源在 Custom_Albums 中的子目录结构，这样不同子目录下的同名谱面
+    会得到互不相同的备份目录（例如 A/Song.mdm 与 B/Song.mdm）。
+    """
+    if not custom_albums_dir:
+        return None
+    try:
+        parent = os.path.dirname(os.path.abspath(source))
+        relative = os.path.relpath(parent, os.path.abspath(custom_albums_dir))
+    except (OSError, ValueError):
+        return None
+    if relative in ("", "."):
+        return []
+    if os.path.isabs(relative) or relative == os.pardir or relative.startswith(os.pardir + os.sep):
+        return None
+    parts = [part for part in relative.split(os.sep) if part not in ("", ".")]
+    return [_safe_filename(part, default="dir") for part in parts]
+
+
+def _read_backup_record(backup_dir: str) -> Optional[dict]:
+    record_path = os.path.join(backup_dir, "record.json")
+    if not os.path.isfile(record_path):
+        return None
+    try:
+        with open(record_path, "rb") as handle:
+            record = json.loads(handle.read().decode("utf-8-sig"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _same_source(left: str, right: str) -> bool:
+    return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+
+
+def _unique_backup_dir(candidate: str, source: str) -> str:
+    """候选目录已被其它来源占用时追加路径哈希，绝不与其它来源共用备份。"""
+    if not os.path.exists(candidate):
+        return candidate
+    record = _read_backup_record(candidate)
+    record_source = record.get("source_path") if record else None
+    if isinstance(record_source, str) and record_source and _same_source(record_source, source):
+        return candidate
+    token = _path_token(source)
+    alternative = candidate + "__" + token
+    index = 2
+    while os.path.exists(alternative):
+        record = _read_backup_record(alternative)
+        record_source = record.get("source_path") if record else None
+        if isinstance(record_source, str) and record_source and _same_source(record_source, source):
+            return alternative
+        alternative = "%s__%s_%d" % (candidate, token, index)
+        index += 1
+    return alternative
+
+
+def _backup_conflict(backup_dir: str, source: str, info_bytes) -> Optional[str]:
+    """确认已有备份确实对应当前原件；无法确认时返回原因（调用方必须保留原谱不动）。"""
+    record = _read_backup_record(backup_dir)
+    if record is not None:
+        record_source = record.get("source_path")
+        if isinstance(record_source, str) and record_source and not _same_source(record_source, source):
+            return "备份目录属于另一个源文件：%s" % record_source
+    backup_info_path = os.path.join(backup_dir, "info.json")
+    if os.path.isfile(backup_info_path):
+        if info_bytes is None:
+            return "现有备份包含 info.json，但当前原谱没有 info.json，无法确认对应关系"
+        try:
+            with open(backup_info_path, "rb") as handle:
+                existing = handle.read()
+        except OSError as exc:
+            return "读取现有备份失败：%s" % exc
+        if existing != bytes(info_bytes):
+            return "现有备份的 info.json 与当前原谱不一致，无法确认对应关系"
+        return None
+    if info_bytes is not None and record is not None:
+        if record.get("sha256"):
+            return "备份记录存在但 info.json 缺失，无法确认对应关系"
+        return "现有备份记录对应没有 info.json 的原谱，无法确认对应关系"
+    if record is None and os.path.isdir(backup_dir):
+        try:
+            occupied = bool(os.listdir(backup_dir))
+        except OSError:
+            occupied = True
+        if occupied:
+            return "备份目录已被占用且缺少 record.json，无法确认对应关系"
+    return None
+
+
+class _BackupConflict(Exception):
+    """已有备份无法对应当前原件：必须放弃本次修复，保留原谱不动。"""
+
+
 def _backup_dir_for(item: ScanItem, payload: dict, game_dir, custom_albums_dir) -> str:
-    """计算该谱面的备份目录 <根>/_ChartFixerBackup/<来源名>/。"""
+    """计算该谱面的备份目录，保证不同源文件不会共用备份。"""
     source = os.path.abspath(item.path)
     if item.kind == "mdm":
         source_name = os.path.splitext(os.path.basename(source))[0]
     else:
         source_name = os.path.basename(os.path.normpath(source))
-    source_name = _safe_filename(source_name, default="chart")
+    safe_name = _safe_filename(source_name, default="chart")
     root = _backup_root(source, game_dir, custom_albums_dir)
-    return os.path.join(root, "_ChartFixerBackup", source_name)
+    relative_parts = _backup_relative_parts(source, custom_albums_dir)
+    if relative_parts is None:
+        # 来源不在 Custom_Albums 内：用“名称 + 路径哈希”保证唯一
+        relative_parts = [safe_name + "__" + _path_token(source)]
+    else:
+        relative_parts = relative_parts + [safe_name]
+    candidate = os.path.join(root, "_ChartFixerBackup", *relative_parts)
+    return _unique_backup_dir(candidate, source)
 
 
 def _write_backup(backup_dir: str, item: ScanItem, source: str, info_bytes, note: str) -> Optional[str]:
-    """把原始 info.json 备份到备份目录，并写入 record.json；返回备份文件路径。"""
+    """把原始 info.json 备份到备份目录，并写入 record.json；返回备份文件路径。
+
+    若已有备份无法确认对应当前原件（含被其它源文件占用），抛出 _BackupConflict，
+    调用方必须保持原谱不动。
+    """
+    conflict = _backup_conflict(backup_dir, source, info_bytes)
+    if conflict:
+        raise _BackupConflict(conflict)
     os.makedirs(backup_dir, exist_ok=True)
     backup_info_path = os.path.join(backup_dir, "info.json")
     written = False
@@ -1539,6 +1654,12 @@ def _convert_cam_inplace(item: ScanItem, payload: dict, game_dir, custom_albums_
 
     if item.kind == "mdm":
         if dry_run:
+            conflict = _backup_conflict(backup_dir, source, info_bytes)
+            if conflict:
+                return ActionResult(
+                    item, False, source,
+                    "预览：备份冲突：%s；正式执行会保留原谱不动" % conflict,
+                )
             action = "补建 info.json" if not payload.get("info_present") else "重写 info.json"
             return ActionResult(
                 item,
@@ -1546,10 +1667,10 @@ def _convert_cam_inplace(item: ScanItem, payload: dict, game_dir, custom_albums_
                 source,
                 "预览：将%s（CAM 规范），原文件备份到 %s；不写入任何文件" % (action, backup_info_path),
             )
-        if info_bytes is not None:
+        try:
             _write_backup(backup_dir, item, source, info_bytes, note)
-        else:
-            _write_backup(backup_dir, item, source, None, note)
+        except _BackupConflict as exc:
+            return ActionResult(item, False, source, "备份冲突：%s；已保留原谱不动" % exc)
         _rewrite_mdm_info(source, canonical)
         tail = "；原 info.json 已备份到 %s" % backup_info_path if info_bytes is not None else "；已补建 info.json"
         return ActionResult(item, True, source, "已就地修复 .mdm 内的 info.json（CAM 规范）" + tail)
@@ -1559,6 +1680,12 @@ def _convert_cam_inplace(item: ScanItem, payload: dict, game_dir, custom_albums_
 
     info_path = os.path.join(source, "info.json")
     if dry_run:
+        conflict = _backup_conflict(backup_dir, source, info_bytes)
+        if conflict:
+            return ActionResult(
+                item, False, source,
+                "预览：备份冲突：%s；正式执行会保留原谱不动" % conflict,
+            )
         action = "补建 info.json" if not payload.get("info_present") else "备份并重写 info.json"
         return ActionResult(
             item,
@@ -1566,7 +1693,10 @@ def _convert_cam_inplace(item: ScanItem, payload: dict, game_dir, custom_albums_
             source,
             "预览：将%s，原文件备份到 %s；不写入任何文件" % (action, backup_info_path),
         )
-    _write_backup(backup_dir, item, source, info_bytes, note)
+    try:
+        _write_backup(backup_dir, item, source, info_bytes, note)
+    except _BackupConflict as exc:
+        return ActionResult(item, False, source, "备份冲突：%s；已保留原谱不动" % exc)
     _write_bytes_atomic(info_path, canonical)
     tail = "；原 info.json 已备份到 %s" % backup_info_path if info_bytes is not None else "；已补建 info.json"
     return ActionResult(item, True, source, "已修复文件夹内的 info.json（CAM 规范）" + tail)

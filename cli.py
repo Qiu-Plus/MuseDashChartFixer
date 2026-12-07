@@ -263,7 +263,7 @@ def build_parser():
         action="store_true",
         help="以 JSON 输出完整结果（便于脚本处理）",
     )
-    parser.add_argument("--version", action="version", version="MuseDashChartFixer 1.1.0")
+    parser.add_argument("--version", action="version", version="MuseDashChartFixer 1.1.1")
     return parser
 
 
